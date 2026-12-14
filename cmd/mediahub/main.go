@@ -1,0 +1,179 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/kanef1/mediahub/internal/config"
+	"github.com/kanef1/mediahub/internal/security"
+	"github.com/kanef1/mediahub/internal/storage/sqlite"
+)
+
+func main() {
+	healthcheckMode := flag.Bool("healthcheck", false, "run HTTP /health probe and exit")
+	flag.Parse()
+
+	if *healthcheckMode {
+		os.Exit(runHealthcheckProbe())
+	}
+
+	if err := run(); err != nil {
+		slog.Error("mediahub exited with error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: cfg.LogLevel,
+	}))
+	slog.SetDefault(logger)
+
+	logger.Info("starting mediahub",
+		"media_root", cfg.MediaRoot,
+		"db_path", cfg.DBPath,
+		"health_addr", cfg.HealthAddr,
+		"download_workers", cfg.DownloadWorkers,
+	)
+
+	jail, err := security.NewPathJail(cfg.MediaRoot)
+	if err != nil {
+		return fmt.Errorf("init media path jail: %w", err)
+	}
+
+	if err := ensureMediaDirs(jail); err != nil {
+		return fmt.Errorf("init media directories: %w", err)
+	}
+
+	db, err := sqlite.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return fmt.Errorf("init sqlite: %w", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			logger.Error("failed to close sqlite", "error", closeErr)
+		}
+	}()
+
+	_ = security.NewSafeHTTPClient(cfg.HTTPTimeout)
+
+	srv := newHealthServer(cfg.HealthAddr, db, logger)
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("healthcheck server listening", "addr", cfg.HealthAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	case srvErr := <-errCh:
+		if srvErr != nil {
+			return fmt.Errorf("health server failed: %w", srvErr)
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown health server: %w", err)
+	}
+
+	logger.Info("mediahub stopped cleanly")
+	return nil
+}
+
+func ensureMediaDirs(jail *security.PathJail) error {
+	dirs := []string{
+		"movies",
+		"series",
+		"cartoons",
+		"documentaries",
+		"downloads/processing",
+		"downloads/completed",
+	}
+	for _, rel := range dirs {
+		safeDir, err := jail.SafePath(rel)
+		if err != nil {
+			return fmt.Errorf("resolve %q: %w", rel, err)
+		}
+		if err := os.MkdirAll(safeDir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %q: %w", safeDir, err)
+		}
+	}
+	return nil
+}
+
+func newHealthServer(addr string, db *sql.DB, logger *slog.Logger) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+
+		w.Header().Set("Content-Type", "application/json")
+		if err := db.PingContext(ctx); err != nil {
+			logger.Warn("healthcheck db ping failed", "error", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"unhealthy"}`))
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+}
+
+func runHealthcheckProbe() int {
+	addr := strings.TrimSpace(os.Getenv("HEALTH_ADDR"))
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + addr + "/health")
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}

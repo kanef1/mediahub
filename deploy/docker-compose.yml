@@ -1,0 +1,40 @@
+services:
+  mediahub:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: mediahub
+    restart: unless-stopped
+    mem_limit: 200m
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ${HOST_MEDIA_DIR:-./media}:/media
+      - ${HOST_DATA_DIR:-./data/mediahub}:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mediahub", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - mediahub_net
+
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    mem_limit: 800m
+    ports:
+      - "${JELLYFIN_BIND_ADDR:-127.0.0.1}:8096:8096"
+    volumes:
+      - ${HOST_JELLYFIN_CONFIG_DIR:-./data/jellyfin/config}:/config
+      - ${HOST_JELLYFIN_CACHE_DIR:-./data/jellyfin/cache}:/cache
+      - ${HOST_MEDIA_DIR:-./media}:/media:ro
+    networks:
+      - mediahub_net
+
+networks:
+  mediahub_net:
+    driver: bridge

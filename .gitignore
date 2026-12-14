@@ -1,0 +1,31 @@
+# Локальные промпты и заметки
+mediahub_prompt.txt
+
+# Переменные окружения и секреты
+.env
+*.env
+!deploy/.env.example
+
+# Go бинарники и артефакты сборки
+/bin/
+/mediahub
+*.exe
+*.test
+*.out
+coverage.*
+
+# Локальные базы данных SQLite
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Локальные рабочие директории данных
+/data/
+/media/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
