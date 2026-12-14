@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +21,7 @@ import (
 	"github.com/kanef1/mediahub/internal/downloader"
 	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/security"
+	"github.com/kanef1/mediahub/internal/sources"
 	"github.com/kanef1/mediahub/internal/storage/sqlite"
 	"github.com/kanef1/mediahub/internal/sysmon"
 )
@@ -270,5 +274,64 @@ func TestBot_CompletedMP4TagOneClickAndSeasonMode(t *testing.T) {
 	st, ok := bot.getSeasonMode(ctx, 42)
 	if !ok || st.NextEpisode != 3 {
 		t.Fatalf("expected NextEpisode=3, got %+v ok=%v", st, ok)
+	}
+}
+
+func TestBot_IncomingURL_EnqueuesAndBlocksSSRF(t *testing.T) {
+	bot, mock, jobs, _ := newTestBot(t)
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// 1. С продакшен SafeHTTPClient ссылка на loopback должна отклоняться (SSRF).
+	safeReg, err := sources.NewRegistry(security.NewSafeHTTPClient(3 * time.Second))
+	if err != nil {
+		t.Fatalf("NewRegistry(safe): %v", err)
+	}
+	bot.opts.Sources = safeReg
+
+	if err := bot.handleMessage(ctx, &tg.Message{
+		PeerID:  &tg.PeerUser{UserID: 42},
+		Message: srv.URL + "/Big.Buck.Bunny.2008.mp4",
+	}); err != nil {
+		t.Fatalf("handleMessage SSRF URL failed: %v", err)
+	}
+	if !strings.Contains(mock.last().Text, "Ссылка отклонена") {
+		t.Fatalf("expected SSRF rejection message, got: %q", mock.last().Text)
+	}
+
+	// 2. С разрешённым тестовым клиентом ссылка ставится в очередь с SourceURL.
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	targetAddr := srv.Listener.Addr().String()
+	tr.DialContext = func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dialCtx, network, targetAddr)
+	}
+	testReg, err := sources.NewRegistry(&http.Client{Transport: tr})
+	if err != nil {
+		t.Fatalf("NewRegistry(test): %v", err)
+	}
+	bot.opts.Sources = testReg
+
+	if err := bot.handleMessage(ctx, &tg.Message{
+		PeerID:  &tg.PeerUser{UserID: 42},
+		Message: "http://media.example.test/Big.Buck.Bunny.2008.mp4",
+	}); err != nil {
+		t.Fatalf("handleMessage valid URL failed: %v", err)
+	}
+	if !strings.Contains(mock.last().Text, "URL-задача #") {
+		t.Fatalf("expected queued URL message, got: %q", mock.last().Text)
+	}
+
+	active, err := jobs.ListActive(ctx)
+	if err != nil || len(active) != 1 || active[0].SourceType != domain.SourceURL {
+		t.Fatalf("expected 1 active URL job, got active=%+v err=%v", active, err)
+	}
+	if active[0].TargetPath != "movies/Big Buck Bunny (2008)/Big Buck Bunny (2008).mp4" {
+		t.Fatalf("unexpected URL job TargetPath: %q", active[0].TargetPath)
 	}
 }

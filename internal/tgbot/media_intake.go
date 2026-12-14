@@ -17,6 +17,7 @@ import (
 	"github.com/kanef1/mediahub/internal/downloader"
 	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/metadata"
+	"github.com/kanef1/mediahub/internal/sources"
 )
 
 type tgSourceRef struct {
@@ -99,6 +100,8 @@ func (b *Bot) handleIncomingVideo(ctx context.Context, userID int64, msgID int, 
 		ext = extFromMime(doc.MimeType)
 	}
 
+	category, title, targetPath, needsClassify := b.planMediaTarget(ctx, userID, msgID, doc.ID, filename, caption, ext)
+
 	ref := tgSourceRef{
 		UserID:           userID,
 		MessageID:        msgID,
@@ -110,56 +113,7 @@ func (b *Bot) handleIncomingVideo(ctx context.Context, userID int64, msgID int, 
 		FileName:         filename,
 		MimeType:         doc.MimeType,
 		Caption:          strings.TrimSpace(caption),
-	}
-
-	var (
-		category   domain.Category
-		title      string
-		targetPath string
-	)
-
-	parsed := metadata.ParseChain(filename, caption, nil)
-	if parsed.Recognized {
-		spec := parsed.Spec
-		if spec.Ext == "" {
-			spec.Ext = ext
-		}
-		if rel, err := library.BuildRelativePath(spec); err == nil {
-			category = spec.Category
-			title = spec.Title
-			targetPath = filepath.ToSlash(rel)
-		}
-	}
-
-	// Если имя/caption не распознаны, но включён режим заливки сезона — применяем его.
-	if targetPath == "" {
-		if st, ok := b.getSeasonMode(ctx, userID); ok && st.Enabled && st.Season >= 1 && st.NextEpisode >= 1 {
-			spec := domain.MediaSpec{
-				Category: domain.CategorySeries,
-				Title:    st.ShowTitle,
-				Year:     st.Year,
-				Season:   st.Season,
-				Episode:  st.NextEpisode,
-				Ext:      ext,
-			}
-			if rel, err := library.BuildRelativePath(spec); err == nil {
-				category = domain.CategorySeries
-				title = fmt.Sprintf("%s S%02dE%02d", st.ShowTitle, st.Season, st.NextEpisode)
-				targetPath = filepath.ToSlash(rel)
-				st.NextEpisode++
-				_ = b.saveSeasonMode(ctx, userID, st)
-			}
-		}
-	}
-
-	if targetPath == "" {
-		ref.NeedsClassify = true
-		safeName := library.SanitizeName(strings.TrimSuffix(filename, filepath.Ext(filename)))
-		if safeName == "" {
-			safeName = fmt.Sprintf("video_%d", doc.ID)
-		}
-		title = safeName + ext
-		targetPath = filepath.ToSlash(filepath.Join("downloads", "completed", fmt.Sprintf("pending_%d_%s%s", msgID, safeName, ext)))
+		NeedsClassify:    needsClassify,
 	}
 
 	rawRef, err := json.Marshal(ref)
@@ -180,7 +134,7 @@ func (b *Bot) handleIncomingVideo(ctx context.Context, userID int64, msgID int, 
 	}
 
 	statusNote := "Файл будет проанализирован (включая MP4-тег) после загрузки."
-	if !ref.NeedsClassify {
+	if !needsClassify {
 		statusNote = "Целевой путь: /media/" + targetPath
 	}
 
@@ -190,9 +144,108 @@ func (b *Bot) handleIncomingVideo(ctx context.Context, userID int64, msgID int, 
 	), nil)
 }
 
-func (b *Bot) handleCompletedTelegramJob(ctx context.Context, ref tgSourceRef, job domain.DownloadJob) {
-	if !ref.NeedsClassify {
-		_ = b.messenger.SendText(ctx, ref.UserID, fmt.Sprintf(
+func (b *Bot) handleIncomingURL(ctx context.Context, userID int64, msgID int, rawURL, hint string) error {
+	if b.opts.Sources == nil {
+		return b.messenger.SendText(ctx, userID, "Загрузка по URL не настроена.", nil)
+	}
+
+	resolved, err := b.opts.Sources.Resolve(ctx, rawURL)
+	if err != nil {
+		return b.messenger.SendText(ctx, userID, "❌ Ссылка отклонена: "+err.Error(), nil)
+	}
+
+	caption := strings.TrimSpace(hint)
+	if caption == "" {
+		caption = resolved.Title
+	}
+
+	ext := strings.ToLower(filepath.Ext(resolved.FileName))
+	if ext == "" {
+		ext = extFromMime(resolved.ContentType)
+	}
+
+	category, title, targetPath, needsClassify := b.planMediaTarget(ctx, userID, msgID, 0, resolved.FileName, caption, ext)
+
+	ref := sources.URLSourceRef{
+		UserID:        userID,
+		URL:           resolved.DownloadURL,
+		OriginalURL:   rawURL,
+		Provider:      resolved.Provider,
+		FileName:      resolved.FileName,
+		Title:         caption,
+		NeedsClassify: needsClassify,
+	}
+	rawRef, err := json.Marshal(ref)
+	if err != nil {
+		return err
+	}
+
+	job, err := b.opts.Downloader.Enqueue(ctx, downloader.EnqueueRequest{
+		SourceType:    domain.SourceURL,
+		SourceRef:     string(rawRef),
+		Category:      category,
+		Title:         title,
+		TargetPath:    targetPath,
+		ExpectedBytes: resolved.SizeBytes,
+	})
+	if err != nil {
+		return b.messenger.SendText(ctx, userID, "❌ Не удалось добавить URL в очередь: "+err.Error(), nil)
+	}
+
+	sizeInfo := "размер уточняется"
+	if resolved.SizeBytes > 0 {
+		sizeInfo = formatBytes(resolved.SizeBytes)
+	}
+	statusNote := "Файл будет проанализирован (включая MP4-тег) после загрузки."
+	if !needsClassify {
+		statusNote = "Целевой путь: /media/" + targetPath
+	}
+
+	return b.messenger.SendText(ctx, userID, fmt.Sprintf(
+		"⏳ URL-задача #%d [%s] добавлена в очередь (%s).\n%s",
+		job.ID, resolved.Provider, sizeInfo, statusNote,
+	), nil)
+}
+
+func (b *Bot) planMediaTarget(ctx context.Context, userID int64, msgID int, docID int64, filename, caption, ext string) (category domain.Category, title, targetPath string, needsClassify bool) {
+	parsed := metadata.ParseChain(filename, caption, nil)
+	if parsed.Recognized {
+		spec := parsed.Spec
+		if spec.Ext == "" {
+			spec.Ext = ext
+		}
+		if rel, err := library.BuildRelativePath(spec); err == nil {
+			return spec.Category, spec.Title, filepath.ToSlash(rel), false
+		}
+	}
+
+	if st, ok := b.getSeasonMode(ctx, userID); ok && st.Enabled && st.Season >= 1 && st.NextEpisode >= 1 {
+		spec := domain.MediaSpec{
+			Category: domain.CategorySeries,
+			Title:    st.ShowTitle,
+			Year:     st.Year,
+			Season:   st.Season,
+			Episode:  st.NextEpisode,
+			Ext:      ext,
+		}
+		if rel, err := library.BuildRelativePath(spec); err == nil {
+			st.NextEpisode++
+			_ = b.saveSeasonMode(ctx, userID, st)
+			return domain.CategorySeries, fmt.Sprintf("%s S%02dE%02d", st.ShowTitle, st.Season, st.NextEpisode-1), filepath.ToSlash(rel), false
+		}
+	}
+
+	safeName := library.SanitizeName(strings.TrimSuffix(filename, filepath.Ext(filename)))
+	if safeName == "" {
+		safeName = fmt.Sprintf("video_%d_%d", msgID, docID)
+	}
+	target := filepath.ToSlash(filepath.Join("downloads", "completed", fmt.Sprintf("pending_%d_%s%s", msgID, safeName, ext)))
+	return "", safeName + ext, target, true
+}
+
+func (b *Bot) handleCompletedJobNotification(ctx context.Context, userID int64, origFileName, caption string, needsClassify bool, job domain.DownloadJob) {
+	if !needsClassify {
+		_ = b.messenger.SendText(ctx, userID, fmt.Sprintf(
 			"✅ Загружено и сохранено:\n/media/%s",
 			job.TargetPath,
 		), nil)
@@ -202,13 +255,13 @@ func (b *Bot) handleCompletedTelegramJob(ctx context.Context, ref tgSourceRef, j
 	// Читаем MP4-тег ©nam из уже скачанного файла без чтения всего файла в память.
 	ext := strings.ToLower(filepath.Ext(job.TargetPath))
 	if ext == "" {
-		ext = strings.ToLower(filepath.Ext(ref.FileName))
+		ext = strings.ToLower(filepath.Ext(origFileName))
 	}
 
 	var parsed metadata.ParseResult
 	if absPath, err := b.opts.Jail.SafePath(job.TargetPath); err == nil {
 		if f, openErr := os.Open(absPath); openErr == nil {
-			parsed = metadata.ParseChain(ref.FileName, ref.Caption, f)
+			parsed = metadata.ParseChain(origFileName, caption, f)
 			_ = f.Close()
 		}
 	}
@@ -217,8 +270,8 @@ func (b *Bot) handleCompletedTelegramJob(ctx context.Context, ref tgSourceRef, j
 	p := &pendingClassification{
 		ID:       pid,
 		RelPath:  job.TargetPath,
-		OrigName: ref.FileName,
-		Caption:  ref.Caption,
+		OrigName: origFileName,
+		Caption:  caption,
 		Ext:      ext,
 		Spec:     parsed.Spec,
 	}
@@ -246,12 +299,26 @@ func (b *Bot) handleCompletedTelegramJob(ctx context.Context, ref tgSourceRef, j
 					{Text: "🗑 Удалить", Data: "m:del:" + pid},
 				},
 			}
-			_ = b.messenger.SendText(ctx, ref.UserID, text, rows)
+			_ = b.messenger.SendText(ctx, userID, text, rows)
 			return
 		}
 	}
 
-	_ = b.showCategoryPicker(ctx, ref.UserID, 0, p)
+	_ = b.showCategoryPicker(ctx, userID, 0, p)
+}
+
+func extractURLMessage(text string) (rawURL, hint string, ok bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 {
+		return "", "", false
+	}
+	first := fields[0]
+	lower := strings.ToLower(first)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return "", "", false
+	}
+	hint = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), first))
+	return first, hint, true
 }
 
 func (b *Bot) showCategoryPicker(ctx context.Context, userID int64, editMsgID int, p *pendingClassification) error {

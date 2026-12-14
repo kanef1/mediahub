@@ -22,6 +22,7 @@ import (
 	"github.com/kanef1/mediahub/internal/jellyfin"
 	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/security"
+	"github.com/kanef1/mediahub/internal/sources"
 	"github.com/kanef1/mediahub/internal/storage/sqlite"
 	"github.com/kanef1/mediahub/internal/sysmon"
 	"github.com/kanef1/mediahub/internal/tgbot"
@@ -109,7 +110,15 @@ func run() error {
 		)
 	}
 
-	_ = security.NewSafeHTTPClient(cfg.HTTPTimeout)
+	safeHTTPClient := security.NewSafeHTTPClient(cfg.HTTPTimeout)
+	sourceRegistry, err := sources.NewRegistry(safeHTTPClient)
+	if err != nil {
+		return fmt.Errorf("init sources registry: %w", err)
+	}
+	urlHandler, err := sources.NewURLHandler(safeHTTPClient, cfg.MaxFileSizeBytes)
+	if err != nil {
+		return fmt.Errorf("init url handler: %w", err)
+	}
 
 	jobRepo, err := sqlite.NewJobRepository(db)
 	if err != nil {
@@ -156,6 +165,7 @@ func run() error {
 		Sysmon:           mon,
 		Jellyfin:         jfClient,
 		Downloader:       dlMgr,
+		Sources:          sourceRegistry,
 		State:            stateRepo,
 		Jobs:             jobRepo,
 	})
@@ -163,6 +173,7 @@ func run() error {
 		return fmt.Errorf("init telegram bot: %w", err)
 	}
 	dlMgr.RegisterHandler(domain.SourceTelegram, bot)
+	dlMgr.RegisterHandler(domain.SourceURL, urlHandler)
 
 	if err := dlMgr.Start(ctx); err != nil {
 		return fmt.Errorf("start downloader manager: %w", err)

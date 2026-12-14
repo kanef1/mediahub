@@ -74,7 +74,7 @@ func (b *Bot) cmdHelp(ctx context.Context, userID int64) error {
 		"/scan — запустить сканирование библиотек Jellyfin",
 		"/season — настройка или отключение режима заливки сезона",
 		"",
-		"Просто отправьте или перешлите видеофайл боту для загрузки.",
+		"Просто отправьте видеофайл или разрешённую ссылку (прямой URL, Internet Archive, Wikimedia Commons, Blender Open Movies).",
 	}, "\n")
 	return b.messenger.SendText(ctx, userID, msg, nil)
 }

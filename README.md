@@ -2,7 +2,7 @@
 
 Личный медиасервер на Go в связке с Jellyfin (управление через Telegram-бота).
 
-## Текущий статус (Этап 4)
+## Текущий статус (Этап 5)
 
 Реализовано:
 - `internal/config` — загрузка и валидация конфигурации из переменных окружения;
@@ -14,7 +14,8 @@
 - `internal/library` — безопасное управление файлами в `/media` и раскладка по структуре Jellyfin;
 - `internal/metadata` — парсер цепочкой `имя файла -> caption -> MP4-тег ©nam`;
 - `internal/downloader` — очередь загрузок с пулом воркеров, отменой по `context.CancelFunc`, ограничением размера, очисткой `.part` и recovery при рестарте;
-- `internal/tgbot` — встроенный MTProto-бот (`gotd/td`) с whitelist `ALLOWED_TELEGRAM_USER_IDS`, опциональным `TG_PROXY_URL`, командами `/status`, `/queue`, `/files`, `/scan`, `/season`, потоковым скачиванием до 4 GB и «режимом заливки сезона»;
+- `internal/sources` — провайдеры разрешённых URL (`DirectHTTP`, `InternetArchive`, `Wikimedia`, `Blender Open Movies`) поверх SSRF-безопасного `http.Client`;
+- `internal/tgbot` — встроенный MTProto-бот (`gotd/td`) с whitelist `ALLOWED_TELEGRAM_USER_IDS`, опциональным `TG_PROXY_URL`, командами `/status`, `/queue`, `/files`, `/scan`, `/season`, приёмом видео до 4 GB, разрешённых ссылок и «режимом заливки сезона»;
 - `cmd/mediahub` — точка входа с локальным `/health` и graceful shutdown;
 - `Dockerfile`, `deploy/docker-compose.yml`, `deploy/.env.example` — контейнеризация из 2 сервисов (`mediahub` и `jellyfin`).
 

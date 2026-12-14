@@ -27,6 +27,7 @@ import (
 	"github.com/kanef1/mediahub/internal/jellyfin"
 	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/security"
+	"github.com/kanef1/mediahub/internal/sources"
 	"github.com/kanef1/mediahub/internal/storage/sqlite"
 	"github.com/kanef1/mediahub/internal/sysmon"
 )
@@ -60,6 +61,7 @@ type Options struct {
 	Sysmon     *sysmon.Monitor
 	Jellyfin   *jellyfin.Client
 	Downloader *downloader.Manager
+	Sources    *sources.Registry
 	State      *sqlite.StateRepository
 	Jobs       *sqlite.JobRepository
 }
@@ -246,14 +248,21 @@ func (b *Bot) Download(ctx context.Context, job domain.DownloadJob, dst io.Write
 
 // NotifyJobCompleted вызывается после завершения задачи в downloader.Manager.
 func (b *Bot) NotifyJobCompleted(ctx context.Context, job domain.DownloadJob) {
-	if job.SourceType != domain.SourceTelegram {
-		return
+	switch job.SourceType {
+	case domain.SourceTelegram:
+		var ref tgSourceRef
+		if err := json.Unmarshal([]byte(job.SourceRef), &ref); err != nil || ref.UserID == 0 {
+			return
+		}
+		b.handleCompletedJobNotification(ctx, ref.UserID, ref.FileName, ref.Caption, ref.NeedsClassify, job)
+
+	case domain.SourceURL:
+		var ref sources.URLSourceRef
+		if err := json.Unmarshal([]byte(job.SourceRef), &ref); err != nil || ref.UserID == 0 {
+			return
+		}
+		b.handleCompletedJobNotification(ctx, ref.UserID, ref.FileName, ref.Title, ref.NeedsClassify, job)
 	}
-	var ref tgSourceRef
-	if err := json.Unmarshal([]byte(job.SourceRef), &ref); err != nil || ref.UserID == 0 {
-		return
-	}
-	b.handleCompletedTelegramJob(ctx, ref, job)
 }
 
 func (b *Bot) handleMessage(ctx context.Context, msg *tg.Message) error {
@@ -284,7 +293,11 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tg.Message) error {
 		return b.handlePromptInput(ctx, userID, prompt, text)
 	}
 
-	return b.messenger.SendText(ctx, userID, "Отправьте видеофайл или воспользуйтесь /help.", nil)
+	if rawURL, hint, isURL := extractURLMessage(text); isURL {
+		return b.handleIncomingURL(ctx, userID, msg.ID, rawURL, hint)
+	}
+
+	return b.messenger.SendText(ctx, userID, "Отправьте видеофайл, разрешённую ссылку или воспользуйтесь /help.", nil)
 }
 
 func (b *Bot) handleCallback(ctx context.Context, upd *tg.UpdateBotCallbackQuery) error {
