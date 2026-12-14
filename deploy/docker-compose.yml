@@ -6,6 +6,8 @@ services:
     container_name: mediahub
     restart: unless-stopped
     mem_limit: 200m
+    environment:
+      GOMEMLIMIT: "160MiB"
     env_file:
       - path: .env
         required: false

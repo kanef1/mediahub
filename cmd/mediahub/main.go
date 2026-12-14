@@ -98,17 +98,18 @@ func run() error {
 	}
 
 	jfClient := jellyfin.NewClient(cfg.JellyfinURL, cfg.JellyfinAPIKey, cfg.HTTPTimeout)
-	pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
-	jfInfo, err := jfClient.Ping(pingCtx)
-	pingCancel()
-	if err != nil {
-		logger.Warn("jellyfin is not reachable yet", "url", cfg.JellyfinURL, "error", err)
-	} else {
-		logger.Info("connected to jellyfin",
-			"server_name", jfInfo.ServerName,
-			"version", jfInfo.Version,
-		)
-	}
+	go func() {
+		pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer pingCancel()
+		if jfInfo, pingErr := jfClient.Ping(pingCtx); pingErr != nil {
+			logger.Warn("jellyfin is not reachable yet", "url", cfg.JellyfinURL, "error", pingErr)
+		} else {
+			logger.Info("connected to jellyfin",
+				"server_name", jfInfo.ServerName,
+				"version", jfInfo.Version,
+			)
+		}
+	}()
 
 	safeHTTPClient := security.NewSafeHTTPClient(cfg.HTTPTimeout)
 	sourceRegistry, err := sources.NewRegistry(safeHTTPClient)
