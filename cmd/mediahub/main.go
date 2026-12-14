@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/kanef1/mediahub/internal/security"
 	"github.com/kanef1/mediahub/internal/storage/sqlite"
 	"github.com/kanef1/mediahub/internal/sysmon"
+	"github.com/kanef1/mediahub/internal/tgbot"
 )
 
 func main() {
@@ -113,27 +115,67 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("init job repository: %w", err)
 	}
+	stateRepo, err := sqlite.NewStateRepository(db)
+	if err != nil {
+		return fmt.Errorf("init state repository: %w", err)
+	}
 
+	var bot *tgbot.Bot
 	dlMgr, err := downloader.NewManager(jobRepo, jail, libMgr, mon, downloader.Options{
 		Workers:          cfg.DownloadWorkers,
 		MaxFileSizeBytes: cfg.MaxFileSizeBytes,
 		Logger:           logger,
 		OnComplete: func(hookCtx context.Context, job domain.DownloadJob) {
-			if !jfClient.IsConfigured() || !job.Category.IsValid() {
-				return
+			if jfClient.IsConfigured() && job.Category.IsValid() {
+				refreshCtx, cancel := context.WithTimeout(hookCtx, 10*time.Second)
+				if err := jfClient.RefreshCategory(refreshCtx, job.Category); err != nil {
+					logger.Warn("jellyfin refresh after download failed", "job_id", job.ID, "error", err)
+				}
+				cancel()
 			}
-			refreshCtx, cancel := context.WithTimeout(hookCtx, 10*time.Second)
-			defer cancel()
-			if err := jfClient.RefreshCategory(refreshCtx, job.Category); err != nil {
-				logger.Warn("jellyfin refresh after download failed", "job_id", job.ID, "error", err)
+			if bot != nil {
+				bot.NotifyJobCompleted(hookCtx, job)
 			}
 		},
 	})
 	if err != nil {
 		return fmt.Errorf("init downloader manager: %w", err)
 	}
+
+	bot, err = tgbot.New(tgbot.Options{
+		APIID:            cfg.TGAPIID,
+		APIHash:          cfg.TGAPIHash,
+		BotToken:         cfg.TGBotToken,
+		ProxyURL:         cfg.TGProxyURL,
+		SessionPath:      filepath.Join(filepath.Dir(cfg.DBPath), "tg-session.json"),
+		AllowedUserIDs:   cfg.AllowedTelegramUserIDs,
+		MaxFileSizeBytes: cfg.MaxFileSizeBytes,
+		Logger:           logger,
+		Jail:             jail,
+		Library:          libMgr,
+		Sysmon:           mon,
+		Jellyfin:         jfClient,
+		Downloader:       dlMgr,
+		State:            stateRepo,
+		Jobs:             jobRepo,
+	})
+	if err != nil {
+		return fmt.Errorf("init telegram bot: %w", err)
+	}
+	dlMgr.RegisterHandler(domain.SourceTelegram, bot)
+
 	if err := dlMgr.Start(ctx); err != nil {
 		return fmt.Errorf("start downloader manager: %w", err)
+	}
+
+	if bot.IsConfigured() {
+		go func() {
+			if err := bot.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("telegram bot stopped with error", "error", err)
+			}
+		}()
+	} else {
+		logger.Warn("telegram bot disabled: TG_API_ID, TG_API_HASH or TG_BOT_TOKEN is not set")
 	}
 
 	srv := newHealthServer(cfg.HealthAddr, db, logger)
