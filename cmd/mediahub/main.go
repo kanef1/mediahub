@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/kanef1/mediahub/internal/config"
 	"github.com/kanef1/mediahub/internal/domain"

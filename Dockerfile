@@ -15,9 +15,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /media /data
+RUN mkdir -p /media /data
 
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out/mediahub /usr/local/bin/mediahub
 
 ENTRYPOINT ["/usr/local/bin/mediahub"]
