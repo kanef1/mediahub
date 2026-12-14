@@ -2,16 +2,18 @@
 
 Личный медиасервер на Go в связке с Jellyfin (управление через Telegram-бота).
 
-## Текущий статус (Этап 2)
+## Текущий статус (Этап 3)
 
 Реализовано:
 - `internal/config` — загрузка и валидация конфигурации из переменных окружения;
-- `internal/domain` — доменные модели (категории, спецификация медиафайла, статусы задач) и общие ошибки;
-- `internal/storage/sqlite` и `migrations/` — SQLite в режиме WAL (`modernc.org/sqlite`, без CGO) и встроенные SQL-миграции;
+- `internal/domain` — доменные модели (категории, спецификация медиафайла, задачи загрузки, ошибки);
+- `internal/storage/sqlite` и `migrations/` — SQLite в режиме WAL (`modernc.org/sqlite`, без CGO), встроенные SQL-миграции и репозиторий очереди загрузок (`JobRepository`);
 - `internal/security` — защита от Path Traversal (`SafePath`) и SSRF-безопасный `http.Client`;
 - `internal/sysmon` — мониторинг CPU, RAM (Linux `/proc`), диска (`Statfs`) и проверка квоты `MIN_FREE_DISK_GB`;
 - `internal/jellyfin` — REST-клиент Jellyfin API (`Ping`, `RefreshAll`, `RefreshCategory`);
 - `internal/library` — безопасное управление файлами в `/media` и раскладка по структуре Jellyfin;
+- `internal/metadata` — парсер цепочкой `имя файла -> caption -> MP4-тег ©nam`;
+- `internal/downloader` — очередь загрузок с пулом воркеров, отменой по `context.CancelFunc`, ограничением размера, очисткой `.part` и recovery при рестарте;
 - `cmd/mediahub` — точка входа с локальным `/health` и graceful shutdown;
 - `Dockerfile`, `deploy/docker-compose.yml`, `deploy/.env.example` — контейнеризация из 2 сервисов (`mediahub` и `jellyfin`).
 

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/kanef1/mediahub/internal/config"
+	"github.com/kanef1/mediahub/internal/domain"
+	"github.com/kanef1/mediahub/internal/downloader"
 	"github.com/kanef1/mediahub/internal/jellyfin"
 	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/security"
@@ -107,6 +109,33 @@ func run() error {
 
 	_ = security.NewSafeHTTPClient(cfg.HTTPTimeout)
 
+	jobRepo, err := sqlite.NewJobRepository(db)
+	if err != nil {
+		return fmt.Errorf("init job repository: %w", err)
+	}
+
+	dlMgr, err := downloader.NewManager(jobRepo, jail, libMgr, mon, downloader.Options{
+		Workers:          cfg.DownloadWorkers,
+		MaxFileSizeBytes: cfg.MaxFileSizeBytes,
+		Logger:           logger,
+		OnComplete: func(hookCtx context.Context, job domain.DownloadJob) {
+			if !jfClient.IsConfigured() || !job.Category.IsValid() {
+				return
+			}
+			refreshCtx, cancel := context.WithTimeout(hookCtx, 10*time.Second)
+			defer cancel()
+			if err := jfClient.RefreshCategory(refreshCtx, job.Category); err != nil {
+				logger.Warn("jellyfin refresh after download failed", "job_id", job.ID, "error", err)
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("init downloader manager: %w", err)
+	}
+	if err := dlMgr.Start(ctx); err != nil {
+		return fmt.Errorf("start downloader manager: %w", err)
+	}
+
 	srv := newHealthServer(cfg.HealthAddr, db, logger)
 	errCh := make(chan error, 1)
 	go func() {
@@ -122,9 +151,14 @@ func run() error {
 		logger.Info("shutdown signal received")
 	case srvErr := <-errCh:
 		if srvErr != nil {
+			stop()
+			dlMgr.Wait()
 			return fmt.Errorf("health server failed: %w", srvErr)
 		}
 	}
+
+	stop()
+	dlMgr.Wait()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

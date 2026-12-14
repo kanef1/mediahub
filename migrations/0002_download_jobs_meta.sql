@@ -1,0 +1,2 @@
+ALTER TABLE download_jobs ADD COLUMN title TEXT NOT NULL DEFAULT '';
+ALTER TABLE download_jobs ADD COLUMN meta_json TEXT NOT NULL DEFAULT '';

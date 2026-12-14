@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var (
@@ -19,6 +20,12 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrNotConfigured возвращается при вызове интеграции без обязательной конфигурации (например, API-ключа).
 	ErrNotConfigured = errors.New("integration is not configured")
+	// ErrFileTooLarge возвращается, если размер загружаемого файла превышает MAX_FILE_SIZE_BYTES.
+	ErrFileTooLarge = errors.New("file exceeds maximum allowed size")
+	// ErrJobNotFound возвращается, если задача загрузки не найдена в базе данных.
+	ErrJobNotFound = errors.New("download job not found")
+	// ErrJobNotCancellable возвращается при попытке отменить уже завершённую задачу.
+	ErrJobNotCancellable = errors.New("download job cannot be cancelled in its current state")
 )
 
 // Category определяет корневую категорию медиатеки в /media.
@@ -71,6 +78,14 @@ const (
 	JobStatusCancelled   JobStatus = "cancelled"
 )
 
+// SourceType определяет источник загрузки медиафайла.
+type SourceType string
+
+const (
+	SourceTelegram SourceType = "telegram"
+	SourceURL      SourceType = "url"
+)
+
 // MediaSpec описывает параметры медиафайла для раскладки по структуре Jellyfin.
 type MediaSpec struct {
 	Category Category
@@ -79,4 +94,22 @@ type MediaSpec struct {
 	Season   int
 	Episode  int
 	Ext      string
+}
+
+// DownloadJob представляет задачу в общей очереди загрузок SQLite.
+type DownloadJob struct {
+	ID              int64
+	SourceType      SourceType
+	SourceRef       string
+	Status          JobStatus
+	Category        Category
+	Title           string
+	TargetPath      string
+	TempPath        string
+	MetaJSON        string
+	TotalBytes      int64
+	DownloadedBytes int64
+	ErrorMessage    string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
