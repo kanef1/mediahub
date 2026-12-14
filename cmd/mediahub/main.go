@@ -16,8 +16,11 @@ import (
 	"time"
 
 	"github.com/kanef1/mediahub/internal/config"
+	"github.com/kanef1/mediahub/internal/jellyfin"
+	"github.com/kanef1/mediahub/internal/library"
 	"github.com/kanef1/mediahub/internal/security"
 	"github.com/kanef1/mediahub/internal/storage/sqlite"
+	"github.com/kanef1/mediahub/internal/sysmon"
 )
 
 func main() {
@@ -60,7 +63,11 @@ func run() error {
 		return fmt.Errorf("init media path jail: %w", err)
 	}
 
-	if err := ensureMediaDirs(jail); err != nil {
+	libMgr, err := library.NewManager(jail)
+	if err != nil {
+		return fmt.Errorf("init library manager: %w", err)
+	}
+	if err := libMgr.EnsureBaseDirs(); err != nil {
 		return fmt.Errorf("init media directories: %w", err)
 	}
 
@@ -73,6 +80,30 @@ func run() error {
 			logger.Error("failed to close sqlite", "error", closeErr)
 		}
 	}()
+
+	mon := sysmon.NewMonitor(cfg.MediaRoot, cfg.MinFreeDiskGB)
+	if diskStats, err := mon.DiskStats(); err != nil {
+		logger.Warn("failed to collect initial disk stats", "error", err)
+	} else {
+		logger.Info("media storage initialized",
+			"available_bytes", diskStats.AvailableBytes,
+			"total_bytes", diskStats.TotalBytes,
+			"min_free_gb", cfg.MinFreeDiskGB,
+		)
+	}
+
+	jfClient := jellyfin.NewClient(cfg.JellyfinURL, cfg.JellyfinAPIKey, cfg.HTTPTimeout)
+	pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
+	jfInfo, err := jfClient.Ping(pingCtx)
+	pingCancel()
+	if err != nil {
+		logger.Warn("jellyfin is not reachable yet", "url", cfg.JellyfinURL, "error", err)
+	} else {
+		logger.Info("connected to jellyfin",
+			"server_name", jfInfo.ServerName,
+			"version", jfInfo.Version,
+		)
+	}
 
 	_ = security.NewSafeHTTPClient(cfg.HTTPTimeout)
 
@@ -103,27 +134,6 @@ func run() error {
 	}
 
 	logger.Info("mediahub stopped cleanly")
-	return nil
-}
-
-func ensureMediaDirs(jail *security.PathJail) error {
-	dirs := []string{
-		"movies",
-		"series",
-		"cartoons",
-		"documentaries",
-		"downloads/processing",
-		"downloads/completed",
-	}
-	for _, rel := range dirs {
-		safeDir, err := jail.SafePath(rel)
-		if err != nil {
-			return fmt.Errorf("resolve %q: %w", rel, err)
-		}
-		if err := os.MkdirAll(safeDir, 0o755); err != nil {
-			return fmt.Errorf("mkdir %q: %w", safeDir, err)
-		}
-	}
 	return nil
 }
 
